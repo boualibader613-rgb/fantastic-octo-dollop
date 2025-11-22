@@ -1,0 +1,202 @@
+name: RDP - Private (Tailscale)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  secure-rdp-private:
+    runs-on: windows-latest
+    timeout-minutes: 3600
+
+    steps:
+      - name: Configure Core RDP Settings (enable RDP + firewall)
+        shell: powershell
+        run: |
+          Write-Host "=== Configure RDP Settings ==="
+
+          # Enable Remote Desktop and (if needed) disable Network Level Authentication
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server' `
+                             -Name "fDenyTSConnections" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "UserAuthentication" -Value 0 -Force
+          Set-ItemProperty -Path 'HKLM:\System\CurrentControlSet\Control\Terminal Server\WinStations\RDP-Tcp' `
+                             -Name "SecurityLayer" -Value 0 -Force
+
+          # Remove existing firewall rule with same name, then add one for testing (Tailscale usually NATs differently)
+          netsh advfirewall firewall delete rule name="RDP-Tailscale" || Write-Host "no existing rule"
+          netsh advfirewall firewall add rule name="RDP-Tailscale" `
+            dir=in action=allow protocol=TCP localport=3389
+
+          Restart-Service -Name TermService -Force
+          Write-Host "RDP enabled and firewall rule added."
+
+      - name: Performance tweaks (disable hibernate, keep high-performance)
+        shell: powershell
+        run: |
+          Write-Host "=== Performance tweaks ==="
+          # Disable hibernation (frees disk and avoids sleep issues)
+          powercfg /hibernate off
+
+          # Try to set power plan to high-performance if available
+          $guidLine = (powercfg -l) | Select-String -Pattern "High performance"
+          if ($guidLine) {
+              # extract GUID from the line
+              $parts = $guidLine.ToString().Trim() -split '\s+'
+              if ($parts.Length -ge 4) {
+                  $guid = $parts[3]
+                  powercfg -setactive $guid
+                  Write-Host "High performance profile activated."
+              } else {
+                  Write-Host "Could not parse High performance GUID, leaving defaults."
+              }
+          } else {
+              # fallback tweaks
+              powercfg -change -standby-timeout-ac 0
+              powercfg -change -monitor-timeout-ac 0
+              Write-Host "Set standby/monitor timeouts to 0 (AC)."
+          }
+
+      - name: Create local RDP user (MyRDP) with strong password (masked) and save creds
+        shell: powershell
+        env:
+          USERNAME: MyRDP
+        run: |
+          Write-Host "=== Create local user ==="
+          Add-Type -AssemblyName System.Security
+
+          # Strong password generation (mix of types)
+          $charSet = @{
+              Upper   = [char[]](65..90)
+              Lower   = [char[]](97..122)
+              Number  = [char[]](48..57)
+              Special = ([char[]](33..47) + [char[]](58..64) + [char[]](91..96) + [char[]](123..126))
+          }
+          $rawPassword = @()
+          $rawPassword += $charSet.Upper | Get-Random -Count 4
+          $rawPassword += $charSet.Lower | Get-Random -Count 4
+          $rawPassword += $charSet.Number | Get-Random -Count 4
+          $rawPassword += $charSet.Special | Get-Random -Count 4
+          $password = -join ($rawPassword | Sort-Object { Get-Random })
+
+          # Mask password in Actions logs
+          Write-Host "::add-mask::$password"
+
+          $securePass = ConvertTo-SecureString $password -AsPlainText -Force
+
+          if (Get-LocalUser -Name $env:USERNAME -ErrorAction SilentlyContinue) {
+              Write-Host "User $env:USERNAME already exists, skipping creation."
+          } else {
+              New-LocalUser -Name $env:USERNAME -Password $securePass -AccountNeverExpires -PasswordNeverExpires
+              Add-LocalGroupMember -Group "Administrators" -Member $env:USERNAME
+              Add-LocalGroupMember -Group "Remote Desktop Users" -Member $env:USERNAME
+              Write-Host "User $env:USERNAME created and added to Administrators & Remote Desktop Users."
+          }
+
+          # Save credentials into a file (this file will be uploaded as artifact in next step)
+          $credsPath = Join-Path $env:GITHUB_WORKSPACE "rdp-credentials.txt"
+          "Address: (will be added later)" | Out-File -FilePath $credsPath -Encoding utf8
+          "Username: $env:USERNAME" | Out-File -Append -FilePath $credsPath -Encoding utf8
+          "Password: $password" | Out-File -Append -FilePath $credsPath -Encoding utf8
+          Write-Host "Credentials file created at $credsPath"
+
+      - name: Install Chocolatey (if missing) and core programs
+        shell: powershell
+        run: |
+          Write-Host "=== Install Chocolatey if missing ==="
+
+          if (-not (Get-Command choco -ErrorAction SilentlyContinue)) {
+              Set-ExecutionPolicy Bypass -Scope Process -Force
+              iex ((New-Object System.Net.WebClient).DownloadString('https://community.chocolatey.org/install.ps1'))
+          } else {
+              Write-Host "Chocolatey already installed."
+          }
+
+          Write-Host "=== Installing programs (Chrome, Python, Node.js, FFmpeg) ==="
+          choco install googlechrome -y --no-progress
+          choco install python -y --no-progress
+          choco install nodejs -y --no-progress
+          choco install ffmpeg -y --no-progress
+
+          Write-Host "Refreshing environment..."
+          try {
+              refreshenv
+          } catch {
+              Write-Host "refreshenv not available (safe to ignore)"
+          }
+
+      - name: Install Tailscale
+        shell: powershell
+        run: |
+          Write-Host "=== Install Tailscale ==="
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.82.0-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+          Remove-Item $installerPath -Force
+
+      - name: Establish Tailscale connection (use secret TAILSCALE_AUTH_KEY)
+        shell: powershell
+        env:
+          TAILSCALE_AUTH_KEY: ${{ secrets.TAILSCALE_AUTH_KEY }}
+        run: |
+          Write-Host "=== Bring up Tailscale ==="
+          if (-not $env:TAILSCALE_AUTH_KEY) {
+              Write-Error "Missing TAILSCALE_AUTH_KEY secret. Add it to repo secrets and re-run."
+              exit 1
+          }
+
+          $hostname = "private-rdp-$env:GITHUB_RUN_ID"
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=$env:TAILSCALE_AUTH_KEY --hostname=$hostname
+
+          # wait for IP
+          $tsIP = $null
+          $retries = 0
+          while (-not $tsIP -and $retries -lt 12) {
+              $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+              Start-Sleep -Seconds 5
+              $retries++
+          }
+
+          if (-not $tsIP) {
+              Write-Error "Tailscale IP not assigned. Exiting."
+              exit 1
+          }
+
+          # Save IP to env and update credentials file
+          echo "TAILSCALE_IP=$tsIP" >> $env:GITHUB_ENV
+          $credsPath = Join-Path $env:GITHUB_WORKSPACE "rdp-credentials.txt"
+          (Get-Content $credsPath) -replace "Address: \(will be added later\)", "Address: $tsIP" | Set-Content -Path $credsPath -Encoding utf8
+          Write-Host "Tailscale IP assigned: $tsIP"
+
+      - name: Verify RDP Accessibility
+        shell: powershell
+        run: |
+          Write-Host "=== Verify RDP accessibility ==="
+          Write-Host "Tailscale IP: $env:TAILSCALE_IP"
+          $testResult = Test-NetConnection -ComputerName $env:TAILSCALE_IP -Port 3389 -WarningAction SilentlyContinue
+          if (-not $testResult.TcpTestSucceeded) {
+              Write-Error "TCP connection to RDP port 3389 failed"
+              exit 1
+          }
+          Write-Host "TCP connectivity successful!"
+
+      - name: Upload credentials as artifact (only you can download from Actions)
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdp-credentials
+          path: rdp-credentials.txt
+
+      - name: Maintain Connection (show access without exposing password)
+        shell: powershell
+        run: |
+          Write-Host "`n=== RDP ACCESS (credentials saved as artifact) ==="
+          Write-Host "Address: $env:TAILSCALE_IP"
+          Write-Host "Username: MyRDP"
+          Write-Host "Password: (saved and masked; download artifact 'rdp-credentials' from Actions page)"
+          Write-Host "==================`n"
+
+          # Keep runner active until manual cancel (or the job timeout)
+          while ($true) {
+              Write-Host "[$(Get-Date)] RDP Active - workflow will remain until cancelled or timeout."
+              Start-Sleep -Seconds 300
+          }
